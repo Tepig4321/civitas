@@ -2,6 +2,8 @@
 
 ElectionCord Civitas desktop source, California data and local release artifacts.
 
+For the multistate Python build, see [City editing and distribution](docs/PIPELINE-CITIES.md).
+
 ## Develop and verify
 
 Use the Node/Python versions in `.node-version` and `.python-version`, run `npm run setup`, then `npm start`. `npm run check` runs the complete local check suite. Run `npm test`, `npm run test:smoke`, `npm run test:editor` and `npm run test:pointer`. Electron checks use hidden windows, temporary profiles and a committed offline Alpine fixture; they do not touch saved user maps. CI runs core/data checks on Linux and desktop checks on macOS/Windows. See [the workflow guide](docs/WORKFLOW.md) for branches, parallel work and release gates. See [the editor guide](docs/EDITOR.md) for tools, history, migration and data methods.
