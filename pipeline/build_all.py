@@ -1,4 +1,5 @@
 import concurrent.futures
+import city_blocks
 import csv
 import glob
 import gzip
@@ -2989,6 +2990,7 @@ body.three-way .legend-ticks { font-size: 0.58rem; margin-top: 0; }
         <button class="district-tool-btn" id="paintby-block" type="button" title="Click a precinct or block group to open its census blocks, then paint the blocks one at a time">Block</button>
         <button class="district-tool-btn active" id="paintby-unit" type="button" data-geo-text="{Unit}">Precinct</button>
         <button class="district-tool-btn" id="paintby-county" type="button">County</button>
+        <button class="district-tool-btn" id="paintby-city" type="button" title="Click inside a city to paint or erase just the area within its borders">City</button>
       </div>
     </div>
     <button id="block-done" type="button" hidden>Close Split Block Group</button>
@@ -4152,7 +4154,14 @@ async function run(data) {
       for(const [id,spec] of Object.entries(data.units)) {
         const recs=doc.parents[id];
         if(!recs){units[id]=null;continue;}
-        const dist=recs.map(r=>Object.hasOwn(spec.ov,r.id)?spec.ov[r.id]:spec.home);
+        let skipped=false;
+        const dist=recs.map(r=>{
+          const key=Object.hasOwn(spec.ov,r.id)?r.id:r.blockId;
+          const current=key!=null&&Object.hasOwn(spec.ov,key)?spec.ov[key]:spec.home;
+          if(!data.paint||r.city!==data.paint.name)return current;
+          if(current!==null&&data.paint.locks[current]){skipped=true;return current;}
+          return data.paint.target;
+        });
         const byDistrict=new Map();
         recs.forEach((r,i)=>{const k=String(dist[i]);if(!byDistrict.has(k))byDistrict.set(k,[]);byDistrict.get(k).push(r);});
         const groups={};
@@ -4163,7 +4172,7 @@ async function run(data) {
           catch(error){unions.set(k,mergeInParts(polygons));}
         }
         for(const [k,mp] of unions)groups[k]=mp;
-        units[id]={ids:recs.map(r=>r.id),w:recs.map(r=>r.w),v:recs.map(r=>r.v),a:recs.map(r=>r.a),dist,groups};
+        units[id]={skipped,ids:recs.map(r=>r.id),blocks:recs.map(r=>r.blockId),w:recs.map(r=>r.w),v:recs.map(r=>r.v),a:recs.map(r=>r.a),dist,groups};
       }
       self.postMessage({id:data.id,units});return;
     }
@@ -4186,7 +4195,7 @@ async function run(data) {
   'use strict';
   const {History,aggregate,setElectionMargin,copy}=root.CivitasEditor;
 
-  function allocate(total,weights) {
+  function distribute(total,weights) {
     const n=weights.length;
     if(!n)return [];
     let sum=0;
@@ -4276,7 +4285,7 @@ async function run(data) {
       }else await ensure(entries.filter(([id])=>!unchanged.has(id)).map(([id])=>id));
       for(const p of parents){
         const saved=state.assignments[p._id]||{district:null,overrides:{}},overrides=saved.overrides||{};
-        if(p._children)for(const a of p._children)a.districtId=Object.hasOwn(overrides,a.id)?overrides[a.id]:p.districtId;
+        if(p._children)for(const a of p._children)a.districtId=savedDistrict(overrides,a,p.districtId);
       }
       bridge.setMeta({count:state.meta.count,mode:state.meta.mode,names:copy(state.names),locked:copy(state.locked)});
       sync();bridge.refresh();
@@ -4342,11 +4351,21 @@ async function run(data) {
 
     function loadManifest() {
       if(manifestPromise)return manifestPromise;
-      manifestPromise=fetch(bridge.dataDir()+'blocks/manifest.json').then(r=>{
+      const token=generation,base=bridge.dataDir()+'blocks/';
+      manifestPromise=fetch(base+'manifest.json').then(r=>{
         if(!r.ok)throw new Error('Block data has not been built for this map yet. Run build_all.py to create it.');
         return r.json();
-      }).then(m=>{manifest=m;for(const p of parents){const s=m.parents[p._id];if(s!==undefined)p.atomFile=bridge.dataDir()+'blocks/'+m.shards[s];}return m;});
-      manifestPromise.catch(()=>{manifestPromise=null;});
+      }).then(m=>{
+        if(token!==generation)throw new Error('Map changed while loading blocks.');
+        manifest=m;
+        for(const p of parents){
+          const cuts=m.cityCuts,slot=cuts?.parents[p._id];
+          const file=slot===undefined?m.shards[m.parents[p._id]]:cuts.files[slot];
+          if(file)p.atomFile=base+file;
+        }
+        return m;
+      });
+      manifestPromise.catch(()=>{if(token===generation)manifestPromise=null;});
       return manifestPromise;
     }
 
@@ -4354,19 +4373,46 @@ async function run(data) {
     // Sharing a unit's figures among its atoms
     // Splits a unit's figures among its blocks so they always add back to the unit.
     // ============================================================================
+    // Allocate to the original blocks first. A city cut cannot move a rounded
+    // resident or vote to a different block, even when the old map is restored.
     function weightsFor(recs,kind) {
-      let arr=recs.map(r=>r[kind]||0),sum=arr.reduce((s,v)=>s+v,0);
-      if(sum>0)return arr;
-      if(kind==='v'){arr=recs.map(r=>r.w||0);sum=arr.reduce((s,v)=>s+v,0);if(sum>0)return arr;}
-      return recs.map(r=>r.a||0);
+      if(!recs.some(r=>r[kind]>0))kind=kind==='v'&&recs.some(r=>r.w>0)?'w':'a';
+      const values=recs.map(r=>r[kind]||0);
+      if(!recs.some(r=>r.blockId!=null))return {values};
+      const blocks=[],splits=[];
+      for(let i=0;i<recs.length;){
+        const start=i++,id=recs[start].blockId;
+        if(id!=null)while(i<recs.length&&recs[i].blockId===id)i++;
+        if(i===start+1){blocks.push(values[start]);continue;}
+        const pieces=values.slice(start,i),scale=kind==='a'?1e6:1e3;
+        splits.push({index:blocks.length,pieces});
+        blocks.push(Math.round(pieces.reduce((sum,x)=>sum+x,0)*scale)/scale);
+      }
+      return {values,blocks,splits};
+    }
+    function allocate(total,weights) {
+      if(!weights.blocks)return distribute(total,weights.values);
+      const parts=distribute(total,weights.blocks);
+      for(let i=weights.splits.length-1;i>=0;i--){
+        const {index,pieces}=weights.splits[i];
+        parts.splice(index,1,...distribute(parts[index],pieces));
+      }
+      return parts;
+    }
+    // An override saved before a city cut applies to every piece of the old block.
+    function savedDistrict(saved,atom,home) {
+      const key=Object.hasOwn(saved,atom.id)?atom.id:atom.blockId;
+      if(key==null||!Object.hasOwn(saved,key))return home;
+      const d=saved[key];
+      return d===null||Number.isInteger(d)?d:home;
     }
     function buildChildren(parent,recs) {
       const w=weightsFor(recs,'w'),v=weightsFor(recs,'v');
       const known=parent._compact?new Map(parent._compact.ids.map((id,i)=>[id,parent._compact.dist[i]])):null;
       const atoms=recs.map((rec,i)=>{
         const polygons=rec.p,rings=polygons.flat();
-        return {id:rec.id,_parent:parent,_polygons:polygons,rings,paths:[null,null,null],bbox:bbox(rings),districtId:known&&known.has(rec.id)?known.get(rec.id):parent.districtId,
-          county:parent.county,city:parent.city,precinct:'Block '+String(rec.id).slice(-4),fill:'#e3e5e9',_w:w[i],_v:v[i],estimated:true};
+        return {id:rec.id,blockId:rec.blockId??rec.id,cityId:rec.city,_parent:parent,_polygons:polygons,rings,paths:[null,null,null],bbox:bbox(rings),districtId:known&&known.has(rec.id)?known.get(rec.id):parent.districtId,
+          county:parent.county,city:parent.city,precinct:'Block '+String(rec.blockId??rec.id).slice(-4),fill:'#e3e5e9',_w:w.values[i],_v:v.values[i],estimated:true};
       });
       for(const key of bridge.staticKeys()){
         if(key==='inc_medw'||key==='inc_medw_20'||key==='hv_medw'||key==='hv_medw_20')continue;
@@ -4405,7 +4451,7 @@ async function run(data) {
         if(p._compact){p._compact=null;splitCount--;}
         return;
       }
-      const recs=unit.ids.map((id,i)=>({w:unit.w[i],v:unit.v[i],a:unit.a[i]}));
+      const recs=unit.ids.map((id,i)=>({blockId:unit.blocks[i],w:unit.w[i],v:unit.v[i],a:unit.a[i]}));
       if(!p._compact)splitCount++;
       p._compact={ids:unit.ids,w:weightsFor(recs,'w'),v:weightsFor(recs,'v'),dist:unit.dist,groups:new Map(keys.map(k=>[k,unit.groups[k]])),shapes:null,sig:null,version:-1};
     }
@@ -4413,17 +4459,13 @@ async function run(data) {
       const c=p._compact,dynamic=bridge.dynamicKeys(),sig=dynamic.map(k=>p[k]||0).join(',');
       if(c.shapes&&c.sig===sig&&c.version===(p._version||0))return c.shapes;
       const names=[...c.groups.keys()],slot=new Map(names.map((k,g)=>[k,g]));
-      const W=names.map(()=>0),V=names.map(()=>0);
-      for(let i=0;i<c.ids.length;i++){const g=slot.get(String(c.dist[i]));W[g]+=c.w[i];V[g]+=c.v[i];}
       const values=names.map(()=>({}));
-      for(const key of bridge.staticKeys()){
+      const slots=c.dist.map(d=>slot.get(String(d)));
+      for(const key of [...bridge.staticKeys(),...dynamic]){
         if(key==='inc_medw'||key==='inc_medw_20'||key==='hv_medw'||key==='hv_medw_20')continue;
-        const parts=allocate(Number(p[key])||0,bridge.voteWeighted(key)?V:W);
-        for(let g=0;g<names.length;g++)values[g][key]=parts[g];
-      }
-      for(const key of dynamic){
-        const parts=allocate(Number(p[key])||0,V);
-        for(let g=0;g<names.length;g++)values[g][key]=parts[g];
+        const parts=allocate(Number(p[key])||0,dynamic.includes(key)||bridge.voteWeighted(key)?c.v:c.w);
+        for(const value of values)value[key]=0;
+        for(let i=0;i<parts.length;i++)values[slots[i]][key]+=parts[i];
       }
       const hh=Number(p.inc_medhh)||0,mw=Number(p.inc_medw)||0,hh20=Number(p.inc_medhh_20)||0,mw20=Number(p.inc_medw_20)||0;
       const hvh=Number(p.hv_medhh)||0,hvw=Number(p.hv_medw)||0,hvh20=Number(p.hv_medhh_20)||0,hvw20=Number(p.hv_medw_20)||0;
@@ -4469,14 +4511,16 @@ async function run(data) {
       c.shapes=null;c.trimmed=false;
       if(!c.groups.has(String(p.districtId))){
         const weight=new Map();
-        for(let i=0;i<c.ids.length;i++)weight.set(c.dist[i],(weight.get(c.dist[i])||0)+c.v[i]);
+        for(let i=0;i<c.ids.length;i++)weight.set(c.dist[i],(weight.get(c.dist[i])||0)+c.v.values[i]);
         let best=null,most=-1;
         for(const [d,x] of weight)if(x>most){most=x;best=d;}
         p.districtId=best;
       }
       return true;
     }
-    async function placeSplits(entries,progress) {
+    async function placeSplits(entries,progress,paint) {
+      const staged=new Map();
+      if(!entries.length)return staged;
       await loadManifest();
       const token=generation,byFile=new Map();
       for(const [id,ov] of entries){
@@ -4495,9 +4539,13 @@ async function run(data) {
           for(let o=0;o<list.length;o+=25){
             const slice=list.slice(o,o+25),units={};
             for(const [id,ov] of slice)units[id]={home:index[id].districtId,ov,subject:index[id].rings};
-            const data=await request({operation:'fragments',url:new URL(file,location.href).href,units},w);
+            const data=await request({operation:'fragments',url:new URL(file,location.href).href,units,paint},w);
             if(token!==generation)throw new Error('The map changed while loading blocks.');
-            for(const [id,unit] of Object.entries(data.units))if(unit)applyCompact(index[id],unit);
+            for(const [id] of slice){
+              const unit=data.units[id];
+              if(!unit)throw new Error('Missing block data for '+id);
+              if(paint)staged.set(id,unit);else applyCompact(index[id],unit);
+            }
             done+=slice.length;
             if(progress)progress(done,entries.length);
             await new Promise(resolve=>setTimeout(resolve,0));
@@ -4505,6 +4553,7 @@ async function run(data) {
         }
       }));
       }finally{releasePool();}
+      return staged;
     }
     function refreshDynamic(parent) {
       const keys=bridge.dynamicKeys();
@@ -4608,7 +4657,7 @@ async function run(data) {
       if(cache&&cache.version===(p._version||0)&&cache.open===(opened===p))return cache.shapes;
       const groups=new Map();
       for(const a of p._children){
-        const key=opened===p?a.id+'|'+a.districtId:String(a.districtId);
+        const key=opened===p?a.blockId+'|'+a.districtId:String(a.districtId);
         if(!groups.has(key))groups.set(key,[]);
         groups.get(key).push(a);
       }
@@ -4625,7 +4674,7 @@ async function run(data) {
             members??=new Set(atoms);
             difference={subject:p.rings,clips:[p._children.filter(a=>!members.has(a)).map(a=>a._polygons)]};
           }
-          shapes.push(groupShape(p,atoms,String(atoms[0].districtId),opened===p?atoms[0].id:null,difference));
+          shapes.push(groupShape(p,atoms,String(atoms[0].districtId),opened===p?atoms[0].blockId:null,difference));
         }
       }
       if(cache)for(const s of cache.shapes)bridge.markDirty(s.districtId);
@@ -4676,173 +4725,84 @@ async function run(data) {
       }
       return changed;
     }
-    function cityKind(x,name) {
-      const rings=x.rings;
-      if(!rings||!rings.length)return x.city===name?'in':'out';
-      let n=0;for(const r of rings)n+=r.length;
-      const step=Math.max(1,Math.floor(n/24));
-      let inside=0,total=0,k=0;
-      for(const r of rings)for(const pt of r){
-        if(k++%step)continue;
-        total++;if(bridge.inCity(name,pt[0],pt[1]))inside++;
-      }
-      if(!total)return 'out';
-      if(inside===total)return 'in';
-      if(inside===0)return cityInsideUnit(rings,name)?'mixed':'out';
-      return 'mixed';
-    }
-    function cityInsideUnit(rings,name) {
-      const cityRings=bridge.cityRings(name);
-      if(!cityRings)return false;
-      for(const cr of cityRings){
-        if(!cr.length)continue;
-        const px=cr[0][0],py=cr[0][1];
-        let inside=false;
-        for(const r of rings)if(ringHas(r,px,py))inside=!inside;
-        if(inside)return true;
-      }
-      return false;
-    }
-    function ringHas(ring,x,y) {
-      let inside=false;
-      for(let i=0,j=ring.length-1;i<ring.length;j=i++){
-        const xi=ring[i][0],yi=ring[i][1],xj=ring[j][0],yj=ring[j][1];
-        if((yi>y)!==(yj>y)&&x<(xj-xi)*(y-yi)/(yj-yi)+xi)inside=!inside;
-      }
-      return inside;
-    }
-    function polysInCity(polygons,name) {
-      if(!polygons||!polygons.length||!polygons[0].length)return false;
-      const inPoly=(x,y)=>polygons.some(poly=>ringHas(poly[0],x,y)&&!poly.slice(1).some(h=>ringHas(h,x,y)));
-      let x0=Infinity,y0=Infinity,x1=-Infinity,y1=-Infinity,sx=0,sy=0;
-      const first=polygons[0][0];
-      for(const poly of polygons)for(const pt of poly[0]){x0=Math.min(x0,pt[0]);y0=Math.min(y0,pt[1]);x1=Math.max(x1,pt[0]);y1=Math.max(y1,pt[1]);}
-      for(const pt of first){sx+=pt[0];sy+=pt[1];}
-      const pts=[],mx=sx/first.length,my=sy/first.length;
-      if(inPoly(mx,my))pts.push([mx,my]);
-      for(const fx of [0.25,0.75])for(const fy of [0.25,0.75]){
-        const x=x0+(x1-x0)*fx,y=y0+(y1-y0)*fy;
-        if(inPoly(x,y))pts.push([x,y]);
-      }
-      if(!pts.length){
-        const step=Math.max(1,Math.floor(first.length/12));
-        let inside=0,total=0;
-        for(let i=0;i<first.length;i+=step){total++;if(bridge.inCity(name,first[i][0],first[i][1]))inside++;}
-        return total>0&&inside*2>total;
-      }
-      let hit=0;
-      for(const pt of pts)if(bridge.inCity(name,pt[0],pt[1]))hit++;
-      return hit*2>pts.length||(hit*2===pts.length&&bridge.inCity(name,pts[0][0],pts[0][1]));
-    }
-    function atomInCity(a,name) { return polysInCity(a._polygons,name); }
-    function cityFraction(polygons,name) {
-      if(!polygons||!polygons.length||!polygons[0].length)return 0;
-      const inPoly=(x,y)=>polygons.some(poly=>ringHas(poly[0],x,y)&&!poly.slice(1).some(h=>ringHas(h,x,y)));
-      let x0=Infinity,y0=Infinity,x1=-Infinity,y1=-Infinity;
-      for(const poly of polygons)for(const pt of poly[0]){x0=Math.min(x0,pt[0]);y0=Math.min(y0,pt[1]);x1=Math.max(x1,pt[0]);y1=Math.max(y1,pt[1]);}
-      const N=6;let total=0,hit=0;
-      for(let i=0;i<N;i++)for(let j=0;j<N;j++){
-        const x=x0+(x1-x0)*(i+0.5)/N,y=y0+(y1-y0)*(j+0.5)/N;
-        if(!inPoly(x,y))continue;
-        total++;if(bridge.inCity(name,x,y))hit++;
-      }
-      return total?hit/total:(polysInCity(polygons,name)?1:0);
-    }
+    // Precomputed from the displayed boundaries. A whole unit can be assigned
+    // without fetching its geometry. Only boundary units have city-tagged pieces.
     async function cityShares(name) {
-      const box=bridge.cityBox(name);
-      if(!box)return null;
-      const out=[],byFile=new Map();
-      for(const x of parents){
-        const b=x.bbox;
-        if(!b||b[2]<box[0]||b[0]>box[2]||b[3]<box[1]||b[1]>box[3])continue;
-        const kind=cityKind(x,name);
-        if(kind==='out')continue;
-        if(kind==='in'){out.push({unit:x,fw:1,fv:1});continue;}
-        await loadManifest();
-        if(!x.atomFile){if(x.city===name)out.push({unit:x,fw:1,fv:1});continue;}
-        if(!byFile.has(x.atomFile))byFile.set(x.atomFile,[]);
-        byFile.get(x.atomFile).push(x._id);
+      const token=generation,cuts=(await loadManifest()).cityCuts;
+      if(!cuts||token!==generation)return null;
+      const out=(cuts.whole[name]||[]).map(id=>({unit:index[id]}));
+      const byFile=new Map();
+      for(const id of cuts.mixed[name]||[]){
+        const file=index[id].atomFile;
+        if(!byFile.has(file))byFile.set(file,[]);
+        byFile.get(file).push(id);
       }
       for(const [file,ids] of byFile){
         for(let o=0;o<ids.length;o+=LOAD_BATCH){
           const data=await request({url:new URL(file,location.href).href,parents:ids.slice(o,o+LOAD_BATCH)});
+          if(token!==generation)return null;
           for(const [id,recs] of Object.entries(data.parents)){
             const w=weightsFor(recs,'w'),v=weightsFor(recs,'v');
-            let tw=0,iw=0,tv=0,iv=0;
-            recs.forEach((rec,i)=>{
-              tw+=w[i];tv+=v[i];
-              const f=cityFraction(rec.p,name);iw+=w[i]*f;iv+=v[i]*f;
-            });
-            if(index[id])out.push({unit:index[id],fw:tw?iw/tw:0,fv:tv?iv/tv:0});
+            const inside=recs.map(r=>r.city===name);
+            const sum=parts=>parts.reduce((n,x,i)=>n+(inside[i]?x:0),0);
+            const area=recs.map(r=>r.a);
+            out.push({unit:index[id],area:sum(area)/(area.reduce((n,x)=>n+x,0)||1),
+              share:(total,byVoters)=>sum(allocate(total,byVoters?v:w))});
           }
-          await new Promise(resolve=>setTimeout(resolve,0));
         }
       }
       return out;
     }
-    function applyCity(name,target,locks) {
-      const box=bridge.cityBox(name),changed=[],crossing=[];
-      const moveCompact=x=>remapCompact(x,d=>(d!==null&&locks[d])?d:target);
-      for(const x of parents){
-        const b=x.bbox;
-        if(!b||b[2]<box[0]||b[0]>box[2]||b[3]<box[1]||b[1]>box[3])continue;
-        const kind=cityKind(x,name);
-        if(kind==='out')continue;
-        if(kind==='mixed'){crossing.push(x);continue;}
-        if(x._children)changed.push(...assignAtoms(x._children,target,locks));
-        else if(x._compact){if(moveCompact(x))changed.push(x);}
-        else if((x.districtId===null||!locks[x.districtId])&&x.districtId!==target){bridge.markDirty(x.districtId);bridge.markDirty(target);x.districtId=target;changed.push(x);}
-      }
-      if(crossing.length){
-        const start=before;before=null;
-        busy=true;updates();notice('Cutting '+crossing.length+' units along the city line…',false,true);
-        (async()=>{
-          try{
-            if(crossing.length>COMPACT_AT){
-              await loadManifest();
-              const entries=[],byFile=new Map();
-              for(const x of crossing){
-                if(x._children){assignAtoms(x._children.filter(a=>atomInCity(a,name)),target,locks);if(x!==opened)releaseIfUniform(x);continue;}
-                if(!x.atomFile)continue;
-                if(!byFile.has(x.atomFile))byFile.set(x.atomFile,[]);
-                byFile.get(x.atomFile).push(x._id);
-              }
-              for(const [file,ids] of byFile){
-                for(let o=0;o<ids.length;o+=LOAD_BATCH){
-                  const data=await request({url:new URL(file,location.href).href,parents:ids.slice(o,o+LOAD_BATCH)});
-                  for(const [id,recs] of Object.entries(data.parents)){
-                    const x=index[id];if(!x)continue;
-                    const ov=overridesOf(x);
-                    for(const rec of recs){
-                      if(!polysInCity(rec.p,name))continue;
-                      const cur=Object.hasOwn(ov,rec.id)?ov[rec.id]:x.districtId;
-                      if(cur!==null&&locks[cur])continue;
-                      if(target===x.districtId)delete ov[rec.id];else ov[rec.id]=target;
-                    }
-                    entries.push([id,ov]);
-                  }
-                  await new Promise(resolve=>setTimeout(resolve,0));
-                }
-              }
-              if(entries.length)await placeSplits(entries);
-            }else{
-              await ensure(crossing.map(x=>x._id));
-              for(const x of crossing){
-                if(!x._children)continue;
-                assignAtoms(x._children.filter(a=>atomInCity(a,name)),target,locks);
-                if(x!==opened)releaseIfUniform(x);
-              }
-            }
-            hideNotice();
-          }catch(error){notice(error.message,true);}
-          finally{
-            busy=false;
-            if(start){const did=history.record(label,start,snapshot());if(did){bridge.changed();bridge.persist();}}
-            updates();sync();bridge.refresh();
+    async function applyCity(name,target,locks) {
+      const token=generation;
+      const originalLocks=JSON.stringify(locks);
+      busy=true;updates();notice('Loading '+name+'…',false,true);
+      try{
+        const cuts=(await loadManifest()).cityCuts;
+        if(token!==generation)return;
+        if(!cuts)throw new Error('Missing city cuts. Rebuild this map with build_all.py.');
+        const whole=(cuts.whole[name]||[]).map(id=>index[id]);
+        const mixed=(cuts.mixed[name]||[]).map(id=>index[id]);
+        if(!whole.length&&!mixed.length)throw new Error('No block coverage for '+name+'.');
+        if([...whole,...mixed].some(p=>!p))throw new Error('City and map data do not match.');
+        // Finish all reads and expensive unions before committing a single edit.
+        const entries=mixed.filter(p=>!p._children).map(p=>[p._id,overridesOf(p)]);
+        const staged=await placeSplits(entries,null,{name,target,locks});
+        if(token!==generation||bridge.readOnly())return;
+        const meta=bridge.meta();
+        if(originalLocks!==JSON.stringify(meta.locked)||target>meta.count||meta.locked[target])
+          throw new Error('District settings changed. Click the city again.');
+        before=snapshot();label=(target===null?'Erase ':'Paint ')+name;
+        let skipped=false;
+        const move=d=>{
+          if(d!==null&&locks[d]){skipped=true;return d;}
+          if(d!==target){bridge.markDirty(d);bridge.markDirty(target);}
+          return target;
+        };
+        for(const p of whole){
+          if(p._children){
+            for(const a of p._children)a.districtId=move(a.districtId);
+            p._version=(p._version||0)+1;
+            releaseIfUniform(p);
+          }else if(p._compact)remapCompact(p,move);
+          else p.districtId=move(p.districtId);
+        }
+        for(const p of mixed){
+          if(p._children){
+            for(const a of p._children)if(a.cityId===name)a.districtId=move(a.districtId);
+            p._version=(p._version||0)+1;
+            releaseIfUniform(p);
+          }else{
+            const unit=staged.get(p._id);
+            if(unit.skipped)skipped=true;
+            for(const d of new Set([p.districtId,...(p._compact?.dist||[]),...unit.dist]))bridge.markDirty(d);
+            applyCompact(p,unit);
           }
-        })();
-      }
-      return changed;
+        }
+        sync();const changed=finish();bridge.refresh();
+        notice(name+(changed?' updated':' unchanged')+(skipped?' · locked pieces skipped':''));
+      }catch(error){if(token===generation){before=null;notice(error.message,true);}}
+      finally{if(token===generation){busy=false;updates();}}
     }
     function apply(s,tool,paintBy,district,locks,isStroke) {
       if(busy||bridge.readOnly())return [];
@@ -4859,10 +4819,15 @@ async function run(data) {
       }
       const split=x=>!!x._children||!!x._compact;
       const moveCompact=x=>remapCompact(x,d=>(d!==null&&locks[d])?d:target);
-      if(paintBy==='city'&&p.city&&bridge.cityBox(p.city))return applyCity(p.city,target,locks);
-      if(paintBy==='county'||(paintBy==='city'&&p.city)){
+      if(paintBy==='city'){
+        const name=bridge.pointedCity();
+        if(!name)notice('Click inside an incorporated city.');
+        else applyCity(name,target,locks);
+        return [];
+      }
+      if(paintBy==='county'){
         if(!splitCount)return null;
-        const list=paintBy==='city'?parents.filter(x=>x.city===p.city):parents.filter(x=>x.county===p.county);
+        const list=parents.filter(x=>x.county===p.county);
         if(!list.some(split))return null;
         const changed=[];
         for(const x of list){
@@ -4912,8 +4877,7 @@ async function run(data) {
             for(const id of ids){
               const p=index[id],saved=overrides[id];
               if(!p._children)continue;
-              const valid=new Set(p._children.map(a=>a.id));
-              for(const a of p._children)if(Object.hasOwn(saved,a.id)&&valid.has(a.id)){const d=saved[a.id];a.districtId=d===null||Number.isInteger(d)?d:p.districtId;}
+              for(const a of p._children)a.districtId=savedDistrict(saved,a,p.districtId);
               p._version=(p._version||0)+1;
             }
             ids.length=0;
@@ -4922,10 +4886,8 @@ async function run(data) {
             if(progress)progress(Math.min(o+100,ids.length),ids.length);
           }
           for(const id of ids){
-            const p=index[id],saved=overrides[id],valid=new Set(p._children.map(a=>a.id));
-            for(const a of p._children)if(Object.hasOwn(saved,a.id)&&valid.has(a.id)){
-              const d=saved[a.id];a.districtId=d===null||Number.isInteger(d)?d:p.districtId;
-            }
+            const p=index[id],saved=overrides[id];
+            for(const a of p._children)a.districtId=savedDistrict(saved,a,p.districtId);
             p._version=(p._version||0)+1;
           }
         }catch(error){notice('Some saved blocks could not be restored: '+error.message,true);}
@@ -4953,7 +4915,7 @@ async function run(data) {
     const api={
       initialize(records){
         generation++;parents=records.slice();index=Object.fromEntries(parents.map(p=>[p._id,p]));
-        splitCount=0;opened=null;history=new History();before=null;merged.clear();merging.clear();mergeQueue.clear();settleMerges();visibleRecords=[];
+        splitCount=0;busy=false;opened=null;history=new History();before=null;merged.clear();merging.clear();mergeQueue.clear();settleMerges();visibleRecords=[];
         manifest=null;manifestPromise=null;
         sync();
       },
@@ -6147,6 +6109,16 @@ __STATES_JS__  };
     }
     return inside;
   }
+  // A precinct can contain several cities, or none at the clicked point.
+  function pointedCity() {
+    if (!hoverWorld || !cityData) return null;
+    var x = hoverWorld.x, y = hoverWorld.y;
+    for (var name in cityBoxByName) {
+      var b = cityBoxByName[name];
+      if (!cdpNames[name] && x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3] && cityContains(name,x,y)) return name;
+    }
+    return null;
+  }
   function cityShown(name) { return !!name && (showCdpPlaces || !cdpNames[name]); }   // false for a census-designated place the map view hides
   var cityData = null, cdpNames = {}, showCdpPlaces = false;   // cities.json as fetched; the names in it that are census-designated places; whether those are drawn
   function applyCityLayer() {
@@ -6858,11 +6830,13 @@ __STATES_JS__  };
 
   var hoverCanvas = document.getElementById('hover-overlay');
   var hoverCtx = hoverCanvas.getContext('2d');
-  var hoverShape = null;
+  var hoverShape = null, hoverCityName = null;
   var brushRadius = 0, brushCursor = null;   // radius in screen pixels; 0 = single-shape tool
-  function brushActive() { return brushRadius > 0 && (activeTool === 'paint' || activeTool === 'eraser') && !(paintBy === 'block' && !(editor && editor.opened)); }
+  function brushActive() { return paintBy !== 'city' && brushRadius > 0 && (activeTool === 'paint' || activeTool === 'eraser') && !(paintBy === 'block' && !(editor && editor.opened)); }
   function setHoverShape(s) {
-    if (s === hoverShape) return;
+    var city = s && paintBy === 'city' ? pointedCity() : null;
+    if (s === hoverShape && city === hoverCityName) return;
+    hoverCityName = city;
     hoverShape = s;
     drawHoverOutline();
   }
@@ -6957,7 +6931,10 @@ __STATES_JS__  };
     var cssScale = baseScale * relScale;
     var p = null;
     if (paintBy === 'county' && (activeTool === 'paint' || activeTool === 'eraser')) p = countyOutlineFor(hoverShape.county);
-    else if (paintBy === 'city' && hoverShape.city && (activeTool === 'paint' || activeTool === 'eraser')) p = cityPathByName[hoverShape.city] || null;
+    else if (paintBy === 'city') {
+      p = cityPathByName[pointedCity()];
+      if (!p) return;
+    }
     if (!p) p = hoverOutlinePath(hoverShape, lodForScale(cssScale), cssScale);
     hoverCtx.setTransform(total, 0, 0, total, dpr * offX - view.x * total, dpr * offY - view.y * total);
     hoverCtx.lineJoin = 'round';
@@ -10396,13 +10373,13 @@ __STATES_JS__  };
   // ============================================================================
   function applyToolTo(s, tool, isStroke) {
     if (mapReadOnly) return [];
-    if (editor) editor.begin(tool === 'eraser' ? 'Erase' : 'Paint');
+    if (editor && paintBy !== 'city') editor.begin(tool === 'eraser' ? 'Erase' : 'Paint');
     if (editor) {
       var handled = editor.apply(s, tool, paintBy, activeDistrictId, districtLocked, !!isStroke);
       if (handled !== null) return handled;
     }
-    var targets = paintBy === 'county' ? (shapesByCounty[s.county] || [s])
-                : paintBy === 'city' && s.city ? (shapesByCity[s.city] || [s]) : [s];   // a unit in no city is painted on its own
+    if (paintBy === 'city') return [];
+    var targets = paintBy === 'county' ? (shapesByCounty[s.county] || [s]) : [s];
     var changed = [];
     targets.forEach(function(x) {
       if (x.districtId !== null && districtLocked[x.districtId]) return;
@@ -10476,8 +10453,8 @@ __STATES_JS__  };
     lastPaintShape = s;
     setHoverShape(s);
     showDetail(s);
-    if (paintBy === 'county' || (paintBy === 'city' && s.city)) {
-      var groupKey = paintBy + ':' + (paintBy === 'county' ? s.county : s.city);
+    if (paintBy === 'county') {
+      var groupKey = paintBy + ':' + s.county;
       if (groupKey === lastPaintCounty) return;
       lastPaintCounty = groupKey;
     }
@@ -10523,7 +10500,7 @@ __STATES_JS__  };
     if (e.button !== undefined && e.button !== 0) return;
     var canPaint = activeTool === 'paint' && activeDistrictId !== null && !districtLocked[activeDistrictId];
     var canBrush = brushActive() && (canPaint || activeTool === 'eraser');
-    if (canBrush || (dragPaintCheckbox.checked && (canPaint || activeTool === 'eraser'))) {
+    if (canBrush || (paintBy !== 'city' && dragPaintCheckbox.checked && (canPaint || activeTool === 'eraser'))) {
       isPainting = true;
       strokeTool = activeTool;
       activePointer = e.pointerId;
@@ -10574,7 +10551,7 @@ __STATES_JS__  };
       if (s) {
         // The panel only changes when the shape, its city-or-not reading, the tools or the data do (any data or colour
         // change redraws the map, which bumps fullDrawSerial), so moving within one shape skips the rebuild and its re-layouts.
-        var inCity = s.city && cityPathByName[s.city] ? cityContains(s.city, hoverWorld.x, hoverWorld.y) : null;
+        var inCity = paintBy === 'city' ? pointedCity() : s.city && cityPathByName[s.city] ? cityContains(s.city, hoverWorld.x, hoverWorld.y) : null;
         var key = fullDrawSerial + '|' + inCity + '|' + s.districtId + '|' + activeDistrictId + '|' + paintBy + '|' + activeTool;
         if (s !== detailShape || key !== hoverDetailKey) { hoverDetailKey = key; showDetail(s); }
       }
@@ -10591,8 +10568,9 @@ __STATES_JS__  };
     if (!isPanning) return;
     isPanning = false;
     canvas.classList.remove('panning');
-    if (moved < 4) {
-      var s = pickAt(e.clientX, e.clientY, paintBy === 'block');
+    if (moved < 4 && e.type !== 'pointercancel') {
+      hoverWorld = screenToWorld(e.clientX, e.clientY);
+      var s = pickAt(e.clientX, e.clientY, paintBy === 'block' || paintBy === 'city');
       if (s) {
         showDetail(s);
         var canPaintClick = activeTool === 'paint' && activeDistrictId !== null && !districtLocked[activeDistrictId];
@@ -10678,9 +10656,9 @@ __STATES_JS__  };
       for (var i = 0; i < keys.length; i++) {
         var k = keys[i];
         var byVoters = BLOCK_DYNAMIC_KEYS.indexOf(k) >= 0 || k === 'totreg' || POP_MORE_KEYS.indexOf(k) >= 0;
-        o[k] = (Number(u[k]) || 0) * (byVoters ? e.fv : e.fw);
+        o[k] = e.share ? e.share(Number(u[k]) || 0, byVoters) : Number(u[k]) || 0;
       }
-      o._km2 = shapeKm2(u) * e.fw;
+      o._km2 = shapeKm2(u) * (e.area ?? 1);
       return o;
     });
   }
@@ -10692,7 +10670,7 @@ __STATES_JS__  };
       if (list) {
         cityShareCache[name] = list;
         countyAggCache = {};
-        if (detailShape && detailShape.city === name) showDetail(detailShape);
+        if (detailShape && (paintBy === 'city' ? pointedCity() : detailShape.city) === name) showDetail(detailShape);
         if (showCityResults && !cityRecolorTimer) cityRecolorTimer = setTimeout(function() { cityRecolorTimer = null; refreshGroupColors(); }, 300);
       }
     }).catch(function() {}).then(function() { delete cityShareBusy[name]; if (done) done(); });
@@ -10722,23 +10700,24 @@ __STATES_JS__  };
   var hoverWorld = null;   // the pointer's place on the map while hovering
   function showDetail(shape) {
     var freeUnit = shape.districtId === null;
-    var byCity = ((paintBy === 'city') || (showCityResults && freeUnit && cityShown(shape.city))) && !!shape.city;   // a unit in no city shows as itself
-    if (byCity && paintBy !== 'city' && hoverWorld && cityPathByName[shape.city] &&
-        !cityContains(shape.city, hoverWorld.x, hoverWorld.y)) byCity = false;
+    var cityName = paintBy === 'city' ? pointedCity() : shape.city;
+    var byCity = !!cityName && (paintBy === 'city' || (showCityResults && freeUnit && cityShown(cityName)));
+    if (byCity && paintBy !== 'city' && hoverWorld && cityPathByName[cityName] &&
+        !cityContains(cityName, hoverWorld.x, hoverWorld.y)) byCity = false;
     var byCounty = !byCity && (paintBy === 'county' || (showCountyResults && freeUnit));
     var byGroup = byCounty || byCity;
     detailGroupKind = byCity ? 'city' : byCounty ? 'county' : '';
-    if (byCity) requestCityShares(shape.city);
+    if (byCity) requestCityShares(cityName);
     updateDetailHeading();
-    var s = byCity ? countyAggregate(shape.city, 'city') : byCounty ? countyAggregate(shape.county) : shape;
+    var s = byCity ? countyAggregate(cityName, 'city') : byCounty ? countyAggregate(shape.county) : shape;
     var totalAll = s.dem + s.rep + s.other;
     placeholder.hidden = true;
     detail.hidden = false;
-    elPrecinct.textContent = byCity ? shape.city : byCounty ? shape.county + ' County' : shape.precinct;
+    elPrecinct.textContent = byCity ? cityName : byCounty ? shape.county + ' County' : shape.precinct;
     elCounty.textContent = byGroup ? s.count.toLocaleString() + ' ' + geoUnit(true) : shape.county + ' County';
     var shownDistrict = shape.districtId;
     if (byGroup && shownDistrict !== null) {
-      var cList = (byCity ? shapesByCity[shape.city] : shapesByCounty[shape.county]) || [shape];
+      var cList = (byCity ? shapesByCity[cityName] : shapesByCounty[shape.county]) || [shape];
       for (var ci = 0; ci < cList.length; ci++) if (cList[ci].districtId !== shownDistrict) { shownDistrict = null; break; }
     }
     var elDistrictLine = document.getElementById('d-district');
@@ -12066,11 +12045,12 @@ __STATES_JS__  };
   });
 
   var paintBy = 'unit';
-  var paintByButtons = { unit: document.getElementById('paintby-unit'), county: document.getElementById('paintby-county'), block: document.getElementById('paintby-block') };
+  var paintByButtons = { unit: document.getElementById('paintby-unit'), county: document.getElementById('paintby-county'), city: document.getElementById('paintby-city'), block: document.getElementById('paintby-block') };
   Object.keys(paintByButtons).forEach(function(k) {
     paintByButtons[k].addEventListener('click', function() {
       if (editor && paintBy !== k) editor.closeBlocks();
       paintBy = k;
+      if (k === 'city' && editor) editor.notice('Click inside an incorporated city to paint or erase it.');
       if (k === 'block' && editor) {
         editor.probe().then(function(ok) {
           editor.notice(ok ? 'Click a ' + geoUnit(false) + ' to open its census blocks.' : 'Block data has not been built yet. Run build_all.py to create it.', !ok);
@@ -12831,6 +12811,7 @@ __STATES_JS__  };
         if (manifest.cities) {
           fetchJSON(geoDir + manifest.cities)
             .then(function(c) {
+              if (!currentState || geoDir !== currentState.dataDir + 'geometry/') return;
               cityData = c;
               cdpNames = {};
               c.records.forEach(function(rec) { if (rec.cdp) cdpNames[rec.name] = true; });
@@ -14064,11 +14045,14 @@ __STATES_JS__  };
     countyLinesOpen = false;
     cityLineRuns = null;
     cityData = null;
+    cityBoxByName = {};
+    hoverWorld = null;
     cdpNames = {};
     cityPathByName = {};
     cityRingsByName = {};
     cityBandsByName = {};
     cityShareCache = {};
+    cityShareBusy = {};
     overlayLines = null;
     overlayPath = null;
     overlayNameEl.textContent = '';
@@ -18246,9 +18230,7 @@ __PRESETS_JS__  ];
     dataDir: function() { return currentState.dataDir; },
     unit: function() { return geoUnit(false); },
     readOnly: function() { return mapReadOnly; },
-    cityBox: function(name) { return cityBoxByName[name] && cityPathByName[name] ? cityBoxByName[name] : null; },
-    inCity: cityContains,
-    cityRings: function(name) { return cityRingsByName[name] || null; },
+    pointedCity: pointedCity,
     path: function(s) { return shapePath(s, 0); },
     staticKeys: function() { return BLOCK_STATIC_KEYS; },
     dynamicKeys: function() { return BLOCK_DYNAMIC_KEYS; },
@@ -19058,6 +19040,10 @@ def main():
         import traceback
         traceback.print_exc()
         print("block layer FAILED (see above): the page is still written, but the Block tool needs this data")
+    else:
+        if BUILD_BLOCK_LAYER:
+            for key in [STATE_KEY] + ([STATE_KEY_BG] if BUILD_BLOCK_GROUPS else []):
+                city_blocks.build(os.path.join(CIVITAS_DIR, "data", key))
     build_presets()
     write_html()
     print("done in %.1fs" % (time.time() - t0))
